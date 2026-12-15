@@ -34,7 +34,11 @@ import dsv41_xarch_ops as xo
 _REF_INF = Path(__file__).resolve().parent / "ref_inference"
 if _REF_INF.exists() and str(_REF_INF) not in sys.path:
     sys.path.insert(0, str(_REF_INF))
-from engram import EngramLayout, NgramHashState
+try:
+    from engram import EngramLayout, NgramHashState
+except ImportError:
+    EngramLayout = None  # type: ignore[assignment]
+    NgramHashState = None  # type: ignore[assignment]
 
 
 LORA_LAYERS = tuple(range(35, 40))  # top 5 layers (35..39): all reside on npu:7 (950) & cuda:3 (H20)
@@ -865,6 +869,9 @@ class XArchDeepSeekV41Model(nn.Module):
                         "h": h[:, qs:qe].detach().cpu().clone(),
                         "pre_mix": pre_mix[:, qs:qe].detach().cpu().clone(),
                         "compress_kv": sr.get("compress_kv").detach().cpu().clone() if sr.get("compress_kv") is not None else None,
+                        "topk_idxs_raw": sr.get("topk_idxs_raw").detach().cpu().clone() if sr.get("topk_idxs_raw") is not None else None,
+                        "index_k": sr.get("index_k").detach().cpu().clone() if sr.get("index_k") is not None else None,
+                        "candidates": sr.get("candidates").detach().cpu().clone() if sr.get("candidates") is not None else None,
                     })
                 info["dumped_per_req"] = dumped_list
 
