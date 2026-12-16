@@ -82,7 +82,9 @@ class XArchDeepseekV41ForCausalLM(nn.Module):
         torch.set_default_dtype(torch.float32)
         try:
             with torch.device("cpu"):
-                self.xarch_model = XArchDeepSeekV41Model(ckpt_dir, devices, tokenizer)
+                self.xarch_model = XArchDeepSeekV41Model(
+                    ckpt_dir, devices, tokenizer, keep_raw_for_training=False
+                )
         finally:
             torch.set_default_dtype(prev_dtype)
 

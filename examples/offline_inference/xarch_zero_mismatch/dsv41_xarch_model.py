@@ -1,13 +1,13 @@
 """Full 40-Layer High-Speed Batched Scheme-1 Quantized Canonical XArch DeepSeek-V4.1-Flash-1017 Model.
 
-Supports B=32+ concurrent batched decode & 2K+ sequence length with 100% 0-bit-diff cross-arch parity
+Supports concurrent batched decode & 2K+ sequence length with 100% 0-bit-diff cross-arch parity
 (NVIDIA H20-3e <-> Huawei Ascend 950DT_9582) AND Prefill == Decode == Chunked-Prefill == Batch-Invariant:
   - Routed Experts (40 layers x 384 experts): compact native packed FP4 (uint8) + UE8M0, fused gate+up GEMM
   - Dense FP8 / BF16 Weights + lm_head: pre-packed Ozaki-I INT8 chunks ONCE at load time (10x-50x faster!)
   - Engram N-gram Hash Tables (layers 1 & 14, 189.1 GiB): zero-copy POSIX mmap on host (0 GiB HBM)
-  - True Ragged Batched Execution across all R active requests (up to B=32+): every dense/HC/norm/Engram/MoE/head
-    op executes ONCE across all tokens in the batch (up to 18x fewer expert dequants & 32x fewer dense GEMMs!)
-  - Canonical Ozaki-I LoRA adapters on top 5 layers (35..39) with hot-reload + SHA-256 weight fingerprinting
+  - True Ragged Batched Execution across all R active requests: every dense/HC/norm/Engram/MoE/head
+    op executes ONCE across all tokens in the batch
+  - Canonical Ozaki-I LoRA adapters on ALL 40 layers (0..39, 160 pairs) with hot-reload + SHA-256 fingerprinting
 """
 
 from __future__ import annotations
@@ -41,11 +41,23 @@ except ImportError:
     NgramHashState = None  # type: ignore[assignment]
 
 
-LORA_LAYERS = tuple(range(35, 40))  # top 5 layers (35..39): all reside on npu:7 (950) & cuda:3 (H20)
+LORA_LAYERS = tuple(range(40))  # all 40 layers (0..39): 160 LoRA pairs (4,935,680 FP32 params)
 LORA_TARGETS = ("wq_a", "wkv", "wo_b", "gate")
 LORA_RANK = 4
 LORA_ALPHA = 16.0
 LORA_SCALE = LORA_ALPHA / LORA_RANK  # 4.0
+
+# Dense FP8 weights needed during differentiable backward recomputation
+_TRAIN_RAW_FP8_KEYS = frozenset({
+    "attn.wq_a",
+    "attn.wq_b",
+    "attn.wkv",
+    "attn.wo_a",
+    "attn.wo_b",
+    "ffn.shared.w1",
+    "ffn.shared.w2",
+    "ffn.shared.w3",
+})
 
 
 class MmapEngramTable:
@@ -564,10 +576,17 @@ class XArchLayer(nn.Module):
 class XArchDeepSeekV41Model(nn.Module):
     """Complete 40-layer High-Speed Batched Scheme-1 Canonical XArch DeepSeek-V4.1-Flash-1017 backbone."""
 
-    def __init__(self, ckpt_dir: str, devices: list[torch.device], tokenizer: Any):
+    def __init__(
+        self,
+        ckpt_dir: str,
+        devices: list[torch.device],
+        tokenizer: Any,
+        keep_raw_for_training: bool = False,
+    ):
         super().__init__()
         self.ckpt_dir = ckpt_dir
         self.devices = devices
+        self.keep_raw_for_training = bool(keep_raw_for_training)
         self.cfg = json.loads(Path(ckpt_dir, "config.json").read_text())
         tc = self.cfg["text_config"]
         self.n_layers = int(tc["num_hidden_layers"])  # 40
@@ -741,7 +760,7 @@ class XArchDeepSeekV41Model(nn.Module):
         # Pre-pack ALL dense FP8 & BF16 weights into Ozaki-I INT8 chunks ONCE at load time!
         t_pack0 = time.time()
         for (lid, dst_p), d in raw_fp8.items():
-            keep_raw = lid in LORA_LAYERS
+            keep_raw = self.keep_raw_for_training and (lid in LORA_LAYERS) and (dst_p in _TRAIN_RAW_FP8_KEYS)
             ql = XArchQuantLinear(d["w"], d["s"], 32, keep_raw=keep_raw)
             self.layers[lid].w[dst_p] = ql
             if dst_p == "attn.wo_a":
@@ -753,8 +772,9 @@ class XArchDeepSeekV41Model(nn.Module):
                     for g in range(self.layers[lid].o_groups)
                 ]
         for lid, layer in enumerate(self.layers):
-            layer.w["ffn.gate_p"] = XArchPackedBF16Linear(layer.w["ffn.gate.weight"], keep_weight=(lid in LORA_LAYERS))
-            if lid not in LORA_LAYERS:
+            keep_gate = self.keep_raw_for_training and (lid in LORA_LAYERS)
+            layer.w["ffn.gate_p"] = XArchPackedBF16Linear(layer.w["ffn.gate.weight"], keep_weight=keep_gate)
+            if not keep_gate:
                 del layer.w["ffn.gate.weight"]
             for src_k, dst_k in [
                 ("comp.wkv", "comp.wkv_p"),
@@ -792,10 +812,10 @@ class XArchDeepSeekV41Model(nn.Module):
                 ak = f"layers.{lid}.{name}.lora_A"
                 bk = f"layers.{lid}.{name}.lora_B"
                 if ak in sd and bk in sd:
-                    layer.lora[name] = (
-                        sd[ak].to(torch.bfloat16).to(layer.device),
-                        sd[bk].to(torch.bfloat16).to(layer.device),
-                    )
+                    a_bf16 = sd[ak].to(torch.bfloat16).contiguous().to(layer.device)
+                    b_bf16 = sd[bk].to(torch.bfloat16).contiguous().to(layer.device)
+                    if int(torch.count_nonzero(b_bf16).item()) > 0:
+                        layer.lora[name] = (a_bf16, b_bf16)
         self.lora_sha256 = h.hexdigest()
         return self.current_weights_sha256()
 
